@@ -11,6 +11,7 @@ public partial class PopupWindow : Window
     public PopupWindow()
     {
         InitializeComponent();
+        WindowPlacement.FitToScreen(this);
         WindowTheme.Apply(this);
         _browser = new RingBrowser(WebView);
         _browser.CloseRequested += (_, _) => Close();

@@ -34,6 +34,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        WindowPlacement.FitToScreen(this);
         _defaultSize = new Size(Width, Height);
         _tray = BuildTray();
         LoadingText.Text = LoadingMessage;
@@ -237,6 +238,10 @@ public partial class MainWindow : Window
             ? new Rect(Left, Top, Width, Height)
             : RestoreBounds;
         WindowState = WindowState.Normal;
+
+        // Leaving the minimized state can lead back to the maximized one first.
+        if (WindowState != WindowState.Normal)
+            WindowState = WindowState.Normal;
         SetToolWindow(true);
         Left = ParkedPosition;
         Top = ParkedPosition;
@@ -254,11 +259,11 @@ public partial class MainWindow : Window
                 SystemParameters.VirtualScreenTop,
                 SystemParameters.VirtualScreenWidth,
                 SystemParameters.VirtualScreenHeight));
+        SetToolWindow(false);
         Left = bounds.Left;
         Top = bounds.Top;
         Width = bounds.Width;
         Height = bounds.Height;
-        SetToolWindow(false);
         if (_maximized)
             WindowState = WindowState.Maximized;
         _parked = false;

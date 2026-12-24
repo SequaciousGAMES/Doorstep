@@ -9,6 +9,9 @@ internal static class NativeMethods
     private const long ToolWindowStyle = 0x00000080;
     private const long AppWindowStyle = 0x00040000;
 
+    private const int Hide = 0;
+    private const int ShowWithoutActivating = 8;
+
     private const uint NoSize = 0x0001;
     private const uint NoMove = 0x0002;
     private const uint NoZOrder = 0x0004;
@@ -24,12 +27,20 @@ internal static class NativeMethods
     /// <summary>Switches a window between having a taskbar button and being left out of the taskbar and Alt+Tab.</summary>
     public static void SetToolWindow(IntPtr window, bool tool)
     {
+        // The taskbar only learns about a window that is shown as a normal one. Without this,
+        // a window that started out as a tool window would never get a button.
+        var showAgain = !tool && IsWindowVisible(window);
+        if (showAgain)
+            ShowWindow(window, Hide);
+
         var style = GetWindowLongPtr(window, ExtendedStyle).ToInt64();
         style = tool
             ? (style | ToolWindowStyle) & ~AppWindowStyle
             : (style & ~ToolWindowStyle) | AppWindowStyle;
         SetWindowLongPtr(window, ExtendedStyle, new IntPtr(style));
         SetWindowPos(window, IntPtr.Zero, 0, 0, 0, 0, NoSize | NoMove | NoZOrder | FrameChanged);
+        if (showAgain)
+            ShowWindow(window, ShowWithoutActivating);
     }
 
     /// <summary>Colors the title bar. Windows 10 ignores the attributes that it does not know.</summary>
@@ -65,6 +76,12 @@ internal static class NativeMethods
 
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
     private static extern IntPtr SetWindowLongPtr(IntPtr window, int index, IntPtr value);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr window, int command);
 
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(
