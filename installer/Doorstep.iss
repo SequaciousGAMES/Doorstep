@@ -1,12 +1,22 @@
 #define MyAppName "Doorstep"
 #define MyAppExeName "Doorstep.exe"
-#define MyAppVersion "1.0.0"
 #define MyAppId "8F3C1D6A-2E47-4B90-A5C8-1D7E9B04F6A2"
+#define WebView2Setup "MicrosoftEdgeWebview2Setup.exe"
+; The identity that Doorstep gives itself in AppIdentity.cs.
+#define MyAppUserModelId "Local.Doorstep"
+#define UninstallRoot "Software\Microsoft\Windows\CurrentVersion\Uninstall"
+; Build.ps1 passes both of these in. The version comes from Doorstep.csproj.
+#ifndef MyAppVersion
+#define MyAppVersion "0.0.0"
+#endif
 #ifndef PayloadBytes
 #define PayloadBytes "200000000"
 #endif
 
 [Setup]
+; The ID ends in two closing braces, because Setup only doubles the opening one. Version 1.0.0
+; was published that way, so it has to stay: with another ID, an update would install a second copy.
+; InstalledCopy.cs looks for the same ID.
 AppId={{{#MyAppId}}}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
@@ -35,37 +45,46 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 CloseApplicationsFilter={#MyAppExeName}
-MinVersion=10.0
+; Windows 10 version 1809.
+MinVersion=10.0.17763
 
 [Files]
 ; The app is not compiled into this installer. Setup downloads the latest public release.
 Source: "https://github.com/SequaciousGAMES/Doorstep/releases/latest/download/Doorstep-win-x64.zip"; DestDir: "{app}"; DestName: "Doorstep-win-x64.zip"; ExternalSize: {#PayloadBytes}; Flags: external download extractarchive recursesubdirs createallsubdirs ignoreversion
-Source: "redist\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
+; Unpacked by PrepareToInstall, which runs before Setup installs any files.
+Source: "redist\{#WebView2Setup}"; Flags: dontcopy
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "Doorstep (unofficial)"
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "Doorstep (unofficial)"; AppUserModelID: "{#MyAppUserModelId}"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 ; Silent updates pass /launch=1. Interactive setup keeps the finish-page checkbox.
-Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent; Check: LaunchAfterUpdate
+; Without runasoriginaluser, an all-users update would open Doorstep as administrator.
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser skipifnotsilent; Check: LaunchAfterUpdate
 
 ; Doorstep's private leftovers only. The shared WebView2 Runtime is not removed.
 [UninstallDelete]
 Type: files; Name: "{userprograms}\{#MyAppName}.lnk"
 Type: filesandordirs; Name: "{localappdata}\Doorstep"
-Type: filesandordirs; Name: "{localappdata}\ToastNotificationManagerCompat\Apps\Local.Doorstep"
+Type: filesandordirs; Name: "{localappdata}\ToastNotificationManagerCompat\Apps\{#MyAppUserModelId}"
 
 [Code]
-function IsWebView2Installed: Boolean;
+const
+  WebView2Client = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+
+function HasWebView2(const RootKey: Integer; const SubKeyName: String): Boolean;
 var
   Version: String;
 begin
-  Result := RegQueryStringValue(HKLM, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Version);
-  if not Result then
-    Result := RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Version);
-  if Result then
-    Result := (Version <> '') and (Version <> '0.0.0.0');
+  Result := RegQueryStringValue(RootKey, SubKeyName, 'pv', Version) and (Version <> '') and (Version <> '0.0.0.0');
+end;
+
+function IsWebView2Installed: Boolean;
+begin
+  Result := HasWebView2(HKLM, 'SOFTWARE\WOW6432Node\' + WebView2Client)
+    or HasWebView2(HKLM, 'SOFTWARE\' + WebView2Client)
+    or HasWebView2(HKCU, 'Software\' + WebView2Client);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -76,7 +95,8 @@ begin
   if IsWebView2Installed then
     exit;
 
-  if not Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe'), '/silent /install', '', SW_SHOW, ewWaitUntilTerminated, ResultCode) then
+  ExtractTemporaryFile('{#WebView2Setup}');
+  if not Exec(ExpandConstant('{tmp}\{#WebView2Setup}'), '/silent /install', '', SW_SHOW, ewWaitUntilTerminated, ResultCode) then
   begin
     Result := 'Doorstep needs the Microsoft Edge WebView2 Runtime, and it could not be installed.';
     exit;
@@ -121,6 +141,31 @@ begin
   end;
 end;
 
+// Doorstep stays open in the notification area, where it holds on to its program files and its
+// private data. The uninstaller doesn't close running programs by itself.
+procedure CloseDoorstep;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if ResultCode = 0 then
+    Sleep(1000);
+end;
+
+function InstallRoot: Integer;
+begin
+  if IsAdminInstallMode then
+    Result := HKLM
+  else
+    Result := HKCU;
+end;
+
+// Version 1.0.0 wrote its version number to a key with one closing brace, which nothing uses.
+procedure RemoveStrayUninstallKey;
+begin
+  RegDeleteKeyIncludingSubkeys(InstallRoot, '{#UninstallRoot}\{{#MyAppId}}_is1');
+end;
+
 procedure RemovePrivateRegistration;
 var
   Activator, Command: String;
@@ -138,19 +183,19 @@ begin
       RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Doorstep');
   RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'Doorstep');
 
-  if RegQueryStringValue(HKCU, 'Software\Classes\AppUserModelId\Local.Doorstep', 'CustomActivator', Activator) then
+  if RegQueryStringValue(HKCU, 'Software\Classes\AppUserModelId\{#MyAppUserModelId}', 'CustomActivator', Activator) then
     if RegQueryStringValue(HKCU, 'Software\Classes\CLSID\' + Activator + '\LocalServer32', '', Command) then
       if Pos('Doorstep.exe', Command) > 0 then
         RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\CLSID\' + Activator);
-  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\AppUserModelId\Local.Doorstep');
-  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Local.Doorstep');
-  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\PushNotifications\Backup\Local.Doorstep');
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\AppUserModelId\{#MyAppUserModelId}');
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{#MyAppUserModelId}');
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\PushNotifications\Backup\{#MyAppUserModelId}');
 end;
 
 procedure RemovePrivateFiles;
 begin
   DelTree(ExpandConstant('{localappdata}\Doorstep'), True, True, True);
-  DelTree(ExpandConstant('{localappdata}\ToastNotificationManagerCompat\Apps\Local.Doorstep'), True, True, True);
+  DelTree(ExpandConstant('{localappdata}\ToastNotificationManagerCompat\Apps\{#MyAppUserModelId}'), True, True, True);
 end;
 
 function LaunchAfterUpdate: Boolean;
@@ -158,26 +203,28 @@ begin
   Result := ExpandConstant('{param:launch|0}') = '1';
 end;
 
+// Setup downloads the latest release, which can be newer than this installer. Windows should
+// list the version that was installed.
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Version: String;
-  Root: Integer;
 begin
   if CurStep <> ssPostInstall then
     exit;
-  if not GetVersionNumbersString(ExpandConstant('{app}\{#MyAppExeName}'), Version) then
-    exit;
-  if IsAdminInstallMode then
-    Root := HKLM
-  else
-    Root := HKCU;
-  RegWriteStringValue(Root, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F3C1D6A-2E47-4B90-A5C8-1D7E9B04F6A2}_is1', 'DisplayVersion', Version);
+
+  RemoveStrayUninstallKey;
+  if GetVersionNumbersString(ExpandConstant('{app}\{#MyAppExeName}'), Version) then
+    RegWriteStringValue(InstallRoot, '{#UninstallRoot}\{{#MyAppId}}}_is1', 'DisplayVersion', Version);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
+  begin
+    CloseDoorstep;
     RemovePrivateRegistration;
+    RemoveStrayUninstallKey;
+  end;
   if CurUninstallStep = usPostUninstall then
     RemovePrivateFiles;
 end;

@@ -1,209 +1,103 @@
+using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
 
-namespace Doorstep;
+namespace Doorstep.Services;
 
+internal readonly record struct NavigationFailure(CoreWebView2WebErrorStatus Status, bool WillRetry);
+
+/// <summary>Keeps one browser view on the Ring site.</summary>
 internal sealed class RingBrowser : IDisposable
 {
-    private readonly WebView2 _webView;
-    private readonly Dictionary<string, CoreWebView2Notification> _notifications = new();
-    private bool _initialized;
-    private bool _loggedAgent;
-    private string? _pendingUrl;
-    private const string LightPageMedia =
-        "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"light\"}]}";
+    private static readonly string[] NotificationOrigins =
+        ["https://account.ring.com", "https://ring.com", "https://www.ring.com"];
 
-    private int _themeGeneration;
-    private int _filterToken;
-    private string? _filterScriptId;
+    private readonly WebView2 _webView;
+    private readonly DispatcherTimer _retryTimer = new();
+    private readonly RetryBackoff _retryDelays = new(TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(5));
+    private PageAppearance? _appearance;
+    private bool _pageProcessLost;
+    private bool _stopped;
 
     public RingBrowser(WebView2 webView)
     {
         _webView = webView;
+        _retryTimer.Tick += (_, _) => Retry();
     }
 
-    public event EventHandler? NavigationSucceeded;
-    public event EventHandler<string>? NavigationFailed;
+    /// <summary>Raised when the site has answered, even if its answer was an error page of its own.</summary>
+    public event EventHandler? PageShown;
 
-    public CoreWebView2? Core => _webView.CoreWebView2;
+    /// <summary>Raised when a page could not be reached at all.</summary>
+    public event EventHandler<NavigationFailure>? NavigationFailed;
 
-    public string Source => _webView.CoreWebView2?.Source ?? "";
+    /// <summary>Raised when the page asks for its window to be closed.</summary>
+    public event EventHandler? CloseRequested;
 
-    public async Task InitializeAsync(string? startUrl, CoreWebView2Environment? environment = null)
+    /// <summary>Raised when the browser process ended. This browser can't be used after that.</summary>
+    public event EventHandler? Stopped;
+
+    /// <summary>Whether to load a failed page again without being asked.</summary>
+    public bool RetriesFailedPages { get; init; }
+
+    public RingNotifications Notifications { get; } = new();
+
+    // The control throws from this property once its browser process has ended.
+    public CoreWebView2? Core => _stopped ? null : _webView.CoreWebView2;
+
+    public async Task InitializeAsync(string? startUrl, CoreWebView2Environment environment)
     {
-        if (_initialized)
-            return;
-        _initialized = true;
-
-        environment ??= await WebViewEnvironment.GetAsync();
-        StatusLog.Write("creating browser view");
         await _webView.EnsureCoreWebView2Async(environment);
-        StatusLog.Write("browser view created");
         var core = _webView.CoreWebView2;
         core.Settings.AreDevToolsEnabled = false;
         core.Settings.IsStatusBarEnabled = false;
-        core.Settings.AreDefaultContextMenusEnabled = true;
         core.Settings.IsWebMessageEnabled = false;
-        core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal;
 
-        await GrantNotificationPermissionAsync(core.Profile);
-        await ApplyAppearanceAsync(reload: false);
+        // Watched from the start, so that a crash during the steps below is not missed.
+        core.ProcessFailed += OnProcessFailed;
+        await AllowNotificationsAsync(core.Profile);
+        _appearance = new PageAppearance(_webView, core);
+        await _appearance.ApplyAsync(reload: false);
 
         core.NavigationStarting += OnNavigationStarting;
-        core.NewWindowRequested += OnNewWindowRequested;
-        core.PermissionRequested += OnPermissionRequested;
-        core.NotificationReceived += OnNotificationReceived;
         core.NavigationCompleted += OnNavigationCompleted;
-        core.ProcessFailed += (_, args) =>
-            StatusLog.Write("webview process failed: " + args.ProcessFailedKind);
+        core.NewWindowRequested += OnNewWindowRequested;
+        core.WindowCloseRequested += (_, _) => CloseRequested?.Invoke(this, EventArgs.Empty);
+        core.PermissionRequested += OnPermissionRequested;
+        core.NotificationReceived += Notifications.OnReceived;
 
-        var destination = _pendingUrl ?? startUrl;
-        _pendingUrl = null;
-        if (!string.IsNullOrWhiteSpace(destination))
-            core.Navigate(destination);
+        if (startUrl != null)
+            core.Navigate(startUrl);
     }
 
-    public void Navigate(string url)
+    /// <summary>Goes to the dashboard, unless the account site is already open.</summary>
+    public void ShowDashboard()
     {
-        if (!RingNavigation.IsAllowed(url))
-            return;
-        if (_webView.CoreWebView2 == null)
-        {
-            _pendingUrl = url;
-            return;
-        }
-
-        _webView.CoreWebView2.Navigate(url);
+        if (Core is { } core && !RingNavigation.IsAccountSite(core.Source))
+            core.Navigate(RingNavigation.DashboardUrl);
     }
 
-    public void Reload() => _webView.CoreWebView2?.Reload();
-
-    public void ApplyAppearance(bool reload) => _ = ApplyAppearanceAsync(reload);
-
-    private async Task ApplyAppearanceAsync(bool reload)
+    public void Reload()
     {
-        var core = _webView.CoreWebView2;
-        if (core == null)
-            return;
-
-        var generation = ++_themeGeneration;
-        var dark = AppearanceSettings.IsDark;
-
-        try
-        {
-            // Menus follow the chosen appearance. The page itself stays on the
-            // light scheme, because the filter darkens that rendering and a dark
-            // page would be inverted back toward light.
-            core.Profile.PreferredColorScheme = dark
-                ? CoreWebView2PreferredColorScheme.Dark
-                : CoreWebView2PreferredColorScheme.Light;
-            _webView.DefaultBackgroundColor = AppearanceSettings.PageColor;
-            await core.CallDevToolsProtocolMethodAsync("Emulation.setEmulatedMedia", LightPageMedia);
-            if (generation != _themeGeneration)
-                return;
-
-            if (dark)
-                await EnsureFilterAsync(core, generation);
-            else
-                RemoveFilter(core);
-
-            if (generation != _themeGeneration)
-                return;
-
-            StatusLog.Write("appearance applied " + AppearanceSettings.Mode.ToString().ToLowerInvariant()
-                + (dark ? " filter" : " light"));
-            if (reload)
-                core.Reload();
-        }
-        catch (Exception ex)
-        {
-            StatusLog.Write("appearance apply failed: " + ex.Message);
-        }
+        _pageProcessLost = false;
+        Core?.Reload();
     }
 
-    private async Task HoldFilteredPageAsync(CoreWebView2 core)
+    public void ApplyAppearance()
     {
-        try
-        {
-            await core.CallDevToolsProtocolMethodAsync("Emulation.setEmulatedMedia", LightPageMedia);
-            await core.ExecuteScriptAsync(AppearanceFilter.Script);
-        }
-        catch (Exception ex)
-        {
-            StatusLog.Write("appearance hold failed: " + ex.Message);
-        }
+        if (!_stopped)
+            _ = _appearance?.ApplyAsync(reload: true);
     }
 
-    private async Task EnsureFilterAsync(CoreWebView2 core, int generation)
+    public void Dispose()
     {
-        if (_filterScriptId != null)
-            return;
-
-        var token = ++_filterToken;
-        var id = await core.AddScriptToExecuteOnDocumentCreatedAsync(AppearanceFilter.Script);
-        if (token != _filterToken || generation != _themeGeneration)
-        {
-            core.RemoveScriptToExecuteOnDocumentCreated(id);
-            return;
-        }
-
-        _filterScriptId = id;
+        _retryTimer.Stop();
+        _webView.Dispose();
     }
 
-    private void RemoveFilter(CoreWebView2 core)
+    private static async Task AllowNotificationsAsync(CoreWebView2Profile profile)
     {
-        _filterToken++;
-        if (_filterScriptId == null)
-            return;
-
-        core.RemoveScriptToExecuteOnDocumentCreated(_filterScriptId);
-        _filterScriptId = null;
-    }
-
-    public void ResumeIfSuspended()
-    {
-        var core = _webView.CoreWebView2;
-        if (core == null)
-            return;
-
-        try
-        {
-            core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal;
-            if (core.IsSuspended)
-                core.Resume();
-        }
-        catch (Exception ex)
-        {
-            StatusLog.Write("resume failed: " + ex.Message);
-        }
-    }
-
-    public void ReportClicked(string? tag)
-    {
-        if (string.IsNullOrWhiteSpace(tag))
-            return;
-
-        var key = tag.StartsWith("web:", StringComparison.Ordinal) ? tag[4..] : tag;
-        if (!_notifications.TryGetValue(key, out var notification)
-            && !_notifications.TryGetValue("last", out notification))
-            return;
-
-        try
-        {
-            notification.ReportClicked();
-        }
-        catch (Exception ex)
-        {
-            StatusLog.Write("notification click report failed: " + ex.Message);
-        }
-    }
-
-    public void Dispose() => _webView.Dispose();
-
-    private static async Task GrantNotificationPermissionAsync(CoreWebView2Profile profile)
-    {
-        string[] origins = ["https://account.ring.com", "https://ring.com", "https://www.ring.com"];
-        foreach (var origin in origins)
+        foreach (var origin in NotificationOrigins)
         {
             try
             {
@@ -214,44 +108,43 @@ internal sealed class RingBrowser : IDisposable
             }
             catch (Exception ex)
             {
-                StatusLog.Write("notification permission failed for " + origin + ": " + ex.Message);
+                StatusLog.Write($"notification permission failed for {origin}: {ex.Message}");
             }
         }
     }
 
-    private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
+    private static void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
         if (RingNavigation.IsAllowed(e.Uri))
             return;
 
         e.Cancel = true;
-        if (RingNavigation.IsHttp(e.Uri))
-            RingNavigation.OpenExternal(e.Uri);
         StatusLog.Write("blocked navigation host=" + RingNavigation.HostOf(e.Uri));
+        RingNavigation.OpenExternal(e.Uri);
     }
 
-    private async void OnNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
+    private static async void OnNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
     {
+        // Handled in every case, so that the browser never opens a window of its own.
+        e.Handled = true;
+        if (!string.IsNullOrWhiteSpace(e.Uri) && !RingNavigation.IsAllowed(e.Uri))
+        {
+            RingNavigation.OpenExternal(e.Uri);
+            return;
+        }
+
         var deferral = e.GetDeferral();
+        PopupWindow? popup = null;
         try
         {
-            if (!string.IsNullOrWhiteSpace(e.Uri) && !RingNavigation.IsAllowed(e.Uri))
-            {
-                e.Handled = true;
-                if (RingNavigation.IsHttp(e.Uri))
-                    RingNavigation.OpenExternal(e.Uri);
-                return;
-            }
-
-            var popup = new PopupWindow();
+            popup = new PopupWindow();
             await popup.InitializeAsync();
             e.NewWindow = popup.Core;
-            e.Handled = true;
         }
         catch (Exception ex)
         {
-            e.Handled = true;
             StatusLog.Write("popup failed: " + ex.Message);
+            popup?.Close();
         }
         finally
         {
@@ -268,65 +161,68 @@ internal sealed class RingBrowser : IDisposable
         }
     }
 
-    private void OnNotificationReceived(object? sender, CoreWebView2NotificationReceivedEventArgs e)
-    {
-        if (!RingNavigation.IsAllowed(e.SenderOrigin))
-            return;
-
-        e.Handled = true;
-        var notification = e.Notification;
-        var key = string.IsNullOrWhiteSpace(notification.Tag) ? "last" : notification.Tag;
-        _notifications[key] = notification;
-        notification.CloseRequested += (_, _) => _notifications.Remove(key);
-        AlertDispatcher.Raise(notification.Title, notification.Body, "web:" + key, null);
-        try
-        {
-            notification.ReportShown();
-        }
-        catch (Exception ex)
-        {
-            StatusLog.Write("notification shown report failed: " + ex.Message);
-        }
-    }
-
     private async void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
-        var core = _webView.CoreWebView2;
-        if (!e.IsSuccess)
+        var page = RingNavigation.Describe(Core?.Source);
+
+        // An answer from the site counts as shown whatever its status, because a check
+        // that the visitor has to pass can arrive as an error.
+        if (e.IsSuccess || e.HttpStatusCode != 0)
         {
-            StatusLog.Write("navigation failed " + e.WebErrorStatus + " " + RingNavigation.Safe(core?.Source));
-            if (e.WebErrorStatus is not CoreWebView2WebErrorStatus.ConnectionAborted
-                and not CoreWebView2WebErrorStatus.OperationCanceled)
+            StatusLog.Write($"navigation ok {page} http={e.HttpStatusCode}");
+            if (!_pageProcessLost)
             {
-                NavigationFailed?.Invoke(this, e.WebErrorStatus.ToString());
+                _retryTimer.Stop();
+                _retryDelays.Reset();
             }
+
+            if (_appearance != null)
+                await _appearance.HoldAsync();
+            PageShown?.Invoke(this, EventArgs.Empty);
             return;
         }
 
-        StatusLog.Write("navigation ok " + RingNavigation.Safe(core?.Source) + " title=" + Trim(core?.DocumentTitle, 80));
-        if (core != null && _filterScriptId != null)
-            await HoldFilteredPageAsync(core);
-        NavigationSucceeded?.Invoke(this, EventArgs.Empty);
-        if (_loggedAgent || core == null)
+        StatusLog.Write($"navigation failed {e.WebErrorStatus} {page}");
+        if (e.WebErrorStatus is CoreWebView2WebErrorStatus.ConnectionAborted
+            or CoreWebView2WebErrorStatus.OperationCanceled)
             return;
 
-        _loggedAgent = true;
-        try
+        var retry = RetriesFailedPages && RingNavigation.IsConnectionProblem(e.WebErrorStatus);
+        if (retry)
+            ScheduleRetry();
+        NavigationFailed?.Invoke(this, new NavigationFailure(e.WebErrorStatus, retry));
+    }
+
+    private void OnProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
+    {
+        StatusLog.Write($"webview process failed: {e.ProcessFailedKind} ({e.Reason})");
+        if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
         {
-            var agent = await core.ExecuteScriptAsync("navigator.userAgent");
-            StatusLog.Write("user agent " + Trim(agent?.Trim('"'), 180));
+            _stopped = true;
+            _retryTimer.Stop();
+            Stopped?.Invoke(this, EventArgs.Empty);
         }
-        catch (Exception ex)
+        else if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited && RetriesFailedPages)
         {
-            StatusLog.Write("user agent failed: " + ex.Message);
+            // The browser puts an error page here by itself. That page must not cancel the retry.
+            _pageProcessLost = true;
+            ScheduleRetry();
         }
     }
 
-    private static string Trim(string? value, int max)
+    private void ScheduleRetry()
     {
-        if (string.IsNullOrWhiteSpace(value))
-            return "";
-        var text = value.Replace('\r', ' ').Replace('\n', ' ').Trim();
-        return text.Length <= max ? text : text[..max];
+        if (_retryTimer.IsEnabled)
+            return;
+
+        _retryTimer.Interval = _retryDelays.Next();
+        _retryTimer.Start();
+        StatusLog.Write($"retry in {_retryTimer.Interval.TotalSeconds:0}s");
+    }
+
+    private void Retry()
+    {
+        _retryTimer.Stop();
+        Reload();
     }
 }

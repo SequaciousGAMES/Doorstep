@@ -1,14 +1,15 @@
 using System.Windows;
 
-namespace Doorstep;
+namespace Doorstep.Services;
 
+/// <summary>Hands notification clicks to the window, and keeps one that arrives before the window exists.</summary>
 internal static class ActivationRouter
 {
-    private static readonly object Gate = new();
-    private static Action<string?>? _handler;
+    private static readonly Lock Gate = new();
+    private static Action<string>? _handler;
     private static string? _pending;
 
-    public static void SetHandler(Action<string?> handler)
+    public static void SetHandler(Action<string> handler)
     {
         string? pending;
         lock (Gate)
@@ -22,15 +23,15 @@ internal static class ActivationRouter
             Dispatch(handler, pending);
     }
 
-    public static void Enqueue(string? arguments)
+    public static void Enqueue(string arguments)
     {
-        Action<string?>? handler;
+        Action<string>? handler;
         lock (Gate)
         {
             handler = _handler;
             if (handler == null)
             {
-                _pending = arguments ?? "";
+                _pending = arguments;
                 return;
             }
         }
@@ -38,26 +39,7 @@ internal static class ActivationRouter
         Dispatch(handler, arguments);
     }
 
-    public static string? GetArgument(string? arguments, string name)
-    {
-        if (string.IsNullOrWhiteSpace(arguments))
-            return null;
-
-        foreach (var part in arguments.Split(['&', ';'], StringSplitOptions.RemoveEmptyEntries))
-        {
-            var separator = part.IndexOf('=');
-            if (separator <= 0)
-                continue;
-            var key = Uri.UnescapeDataString(part[..separator]);
-            if (!key.Equals(name, StringComparison.OrdinalIgnoreCase))
-                continue;
-            return Uri.UnescapeDataString(part[(separator + 1)..]);
-        }
-
-        return null;
-    }
-
-    private static void Dispatch(Action<string?> handler, string? arguments)
+    private static void Dispatch(Action<string> handler, string arguments)
     {
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher == null || dispatcher.CheckAccess())

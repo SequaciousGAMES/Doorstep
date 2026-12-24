@@ -8,7 +8,6 @@
         Height="760"
         MinWidth="400"
         MinHeight="500"
-        WindowStartupLocation="CenterScreen"
-        Background="#101418">
+        WindowStartupLocation="CenterScreen">
     <wv2:WebView2 x:Name="WebView" />
 </Window>

@@ -1,5 +1,6 @@
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+$project = Join-Path $root "src\Doorstep\Doorstep.csproj"
 $publish = Join-Path $root "artifacts\publish"
 $redist = Join-Path $PSScriptRoot "redist"
 $bootstrapper = Join-Path $redist "MicrosoftEdgeWebview2Setup.exe"
@@ -13,18 +14,23 @@ if (-not $iscc) {
     throw "Inno Setup 6 is not installed. Install it, then run this script again."
 }
 
+# The version is set in Doorstep.csproj only.
+$version = dotnet msbuild $project -getProperty:Version
+if ($LASTEXITCODE -ne 0 -or -not $version) {
+    throw "Couldn't read the version from Doorstep.csproj."
+}
+
 if (Test-Path $publish) {
     Remove-Item $publish -Recurse -Force
 }
 
-dotnet publish (Join-Path $root "src\Doorstep\Doorstep.csproj") `
+dotnet publish $project `
     -c Release `
     -r win-x64 `
     --self-contained true `
-    -p:PublishSingleFile=false `
     -o $publish
 if ($LASTEXITCODE -ne 0) {
-    throw "Publish failed."
+    throw "Publish failed. Building Doorstep needs the .NET 10 SDK."
 }
 
 $files = @(Get-ChildItem $publish -Recurse -File | Where-Object { $_.Extension -notin ".pdb", ".xml" })
@@ -48,6 +54,7 @@ foreach ($assembly in @("System.IO.Compression", "System.IO.Compression.FileSyst
         Add-Type -AssemblyName $assembly -ErrorAction Stop
     }
     catch {
+        # PowerShell 7 already has these loaded.
     }
 }
 $archive = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
@@ -71,10 +78,11 @@ if (-not (Test-Path $bootstrapper)) {
     Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $bootstrapper
 }
 
-& $iscc "/DPayloadBytes=$payloadBytes" (Join-Path $PSScriptRoot "Doorstep.iss")
+& $iscc "/DMyAppVersion=$version" "/DPayloadBytes=$payloadBytes" (Join-Path $PSScriptRoot "Doorstep.iss")
 if ($LASTEXITCODE -ne 0) {
     throw "Installer compile failed."
 }
 
+Write-Host "Version: $version"
 Write-Host "Package: $zip ($payloadBytes bytes uncompressed)"
 Write-Host "Installer: $(Join-Path $root 'artifacts\DoorstepSetup.exe')"

@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Threading;
+using Doorstep.Services;
 using Microsoft.Toolkit.Uwp.Notifications;
 
 namespace Doorstep;
@@ -11,7 +12,6 @@ public partial class App : Application
     public App()
     {
         AppIdentity.SetProcessId();
-        AppIdentity.Register();
         InitializeComponent();
     }
 
@@ -19,44 +19,35 @@ public partial class App : Application
     {
         base.OnStartup(e);
         DispatcherUnhandledException += OnDispatcherUnhandledException;
-        AppearanceSettings.Load();
-        UpdateSettings.Load();
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+            StatusLog.Write("task error: " + args.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+            StatusLog.Write("fatal error: " + args.ExceptionObject);
 
         var background = HasArg(e.Args, "--background");
         var testToast = HasArg(e.Args, "--test-toast");
-        var toastActivated = ToastNotificationManagerCompat.WasCurrentProcessToastActivated();
         StatusLog.Write(background ? "starting background" : "starting window");
 
         if (!InstanceManager.TryStart(OnRemoteCommand))
         {
-            var command = testToast ? "test-toast" : "show";
-            StatusLog.Write("signaling " + command);
-            try
-            {
-                InstanceManager.Signal(command);
-            }
-            catch (Exception ex)
-            {
-                StatusLog.Write("signal failed: " + ex.Message);
-            }
+            // Starting with Windows must not raise the window of a copy that is already open.
+            if (testToast)
+                SignalRunningInstance(InstanceManager.TestToastCommand);
+            else if (!background)
+                SignalRunningInstance(InstanceManager.ShowCommand);
 
             Shutdown();
             return;
         }
 
-        if (!DisclaimerNotice.IsAcknowledged)
-        {
-            var notice = new DisclaimerWindow();
-            var accepted = notice.ShowDialog() == true;
-            if (!accepted)
-            {
-                StatusLog.Write("notice declined");
-                Shutdown();
-                return;
-            }
+        AppIdentity.Register();
+        AppearanceSettings.Load();
+        var toastActivated = ToastNotificationManagerCompat.WasCurrentProcessToastActivated();
 
-            DisclaimerNotice.Acknowledge();
-            StatusLog.Write("notice accepted");
+        if (!ConfirmDisclaimer())
+        {
+            Shutdown();
+            return;
         }
 
         try
@@ -74,14 +65,20 @@ public partial class App : Application
         if (background && !testToast && !toastActivated)
             _window.StartInTray();
 
-        StatusLog.Write("showing window");
         _window.Show();
-        StatusLog.Write("window shown");
         _window.StartShell();
-        ActivationRouter.SetHandler(arguments => _window.OpenFromToast(arguments));
+        ActivationRouter.SetHandler(_window.OpenFromToast);
 
         if (testToast)
             ToastService.ShowTest();
+    }
+
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    {
+        // Raised for sign-out, for shutdown, and when Setup closes Doorstep to update it.
+        StatusLog.Write("session ending");
+        _window?.AllowExit();
+        base.OnSessionEnding(e);
     }
 
     protected override void OnExit(ExitEventArgs e)
@@ -90,12 +87,41 @@ public partial class App : Application
         base.OnExit(e);
     }
 
+    private static bool ConfirmDisclaimer()
+    {
+        if (DisclaimerNotice.IsAcknowledged)
+            return true;
+
+        if (new DisclaimerWindow().ShowDialog() != true)
+        {
+            StatusLog.Write("notice declined");
+            return false;
+        }
+
+        DisclaimerNotice.Acknowledge();
+        StatusLog.Write("notice accepted");
+        return true;
+    }
+
+    private static void SignalRunningInstance(string command)
+    {
+        try
+        {
+            InstanceManager.Signal(command);
+            StatusLog.Write("signaled " + command);
+        }
+        catch (Exception ex)
+        {
+            StatusLog.Write("signal failed: " + ex.Message);
+        }
+    }
+
     private void OnRemoteCommand(string command)
     {
         StatusLog.Write("remote " + command);
         Dispatcher.BeginInvoke(DispatcherPriority.Send, () =>
         {
-            if (command == "test-toast")
+            if (command == InstanceManager.TestToastCommand)
                 ToastService.ShowTest();
             else
                 _window?.BringToFront();
@@ -104,10 +130,11 @@ public partial class App : Application
 
     private static void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
-        StatusLog.Write("ui error: " + e.Exception.Message);
+        // Doorstep has to stay up to deliver alerts, so one failed UI action does not end it.
+        StatusLog.Write("ui error: " + e.Exception);
         e.Handled = true;
     }
 
-    private static bool HasArg(IEnumerable<string> args, string value) =>
-        args.Any(arg => arg.Equals(value, StringComparison.OrdinalIgnoreCase));
+    private static bool HasArg(string[] args, string value) =>
+        args.Contains(value, StringComparer.OrdinalIgnoreCase);
 }

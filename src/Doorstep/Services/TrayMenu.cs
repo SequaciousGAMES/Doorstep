@@ -1,6 +1,4 @@
-using System.Runtime.InteropServices;
-
-namespace Doorstep;
+namespace Doorstep.Services;
 
 internal enum TrayCommand
 {
@@ -18,121 +16,74 @@ internal enum TrayCommand
     Quit = 99
 }
 
+/// <summary>The menu on the notification area icon.</summary>
 internal static class TrayMenu
 {
-    public static TrayCommand Show(IntPtr owner, AppearanceMode appearance, bool startWithWindows, bool checkAtStartup, bool updateAvailable)
+    private const uint StringItem = 0x0000;
+    private const uint CheckedItem = 0x0008;
+    private const uint PopupItem = 0x0010;
+    private const uint SeparatorItem = 0x0800;
+    private const uint RightButton = 0x0002;
+    private const uint ReturnCommand = 0x0100;
+
+    /// <summary>Shows the menu at the pointer, and waits until something is chosen or the menu is dismissed.</summary>
+    public static TrayCommand Show(
+        IntPtr owner, AppearanceMode appearance, bool startWithWindows, bool checkAtStartup, bool updateAvailable)
     {
-        if (owner == IntPtr.Zero)
+        if (owner == IntPtr.Zero || !NativeMethods.GetCursorPos(out var point))
         {
             StatusLog.Write("tray menu skipped");
             return TrayCommand.None;
         }
 
-        StatusLog.Write("tray menu");
-
-        var menu = CreatePopupMenu();
-        var themes = CreatePopupMenu();
+        // Destroying the menu also destroys the submenu that is attached to it.
+        var menu = NativeMethods.CreatePopupMenu();
         try
         {
-            Append(themes, appearance == AppearanceMode.System, (uint)TrayCommand.AppearanceSystem, "System");
-            Append(themes, appearance == AppearanceMode.Light, (uint)TrayCommand.AppearanceLight, "Light");
-            Append(themes, appearance == AppearanceMode.Dark, (uint)TrayCommand.AppearanceDark, "Dark");
+            var themes = NativeMethods.CreatePopupMenu();
+            Append(themes, TrayCommand.AppearanceSystem, "System", appearance == AppearanceMode.System);
+            Append(themes, TrayCommand.AppearanceLight, "Light", appearance == AppearanceMode.Light);
+            Append(themes, TrayCommand.AppearanceDark, "Dark", appearance == AppearanceMode.Dark);
 
-            Append(menu, false, (uint)TrayCommand.Show, "Show");
-            Append(menu, false, (uint)TrayCommand.Reload, "Reload");
-            Append(menu, false, (uint)TrayCommand.Test, "Send test notification");
-            Append(menu, startWithWindows, (uint)TrayCommand.Startup, "Start with Windows");
-            Append(menu, false, (uint)TrayCommand.Check, "Check for updates");
+            Append(menu, TrayCommand.Show, "Show");
+            Append(menu, TrayCommand.Reload, "Reload");
+            Append(menu, TrayCommand.Test, "Send test notification");
+            Append(menu, TrayCommand.Startup, "Start with Windows", startWithWindows);
+            Append(menu, TrayCommand.Check, "Check for updates");
             if (updateAvailable)
-                Append(menu, false, (uint)TrayCommand.Install, "Install update");
-            Append(menu, checkAtStartup, (uint)TrayCommand.CheckAtStartup, "Check for updates at startup");
-            AppendMenu(menu, Popup, (UIntPtr)(ulong)themes.ToInt64(), "Appearance");
-            AppendMenu(menu, Separator, UIntPtr.Zero, null);
-            Append(menu, false, (uint)TrayCommand.Quit, "Quit");
+                Append(menu, TrayCommand.Install, "Install update");
+            Append(menu, TrayCommand.CheckAtStartup, "Check for updates at startup", checkAtStartup);
+            NativeMethods.AppendMenu(menu, PopupItem, (UIntPtr)themes, "Appearance");
+            NativeMethods.AppendMenu(menu, SeparatorItem, UIntPtr.Zero, null);
+            Append(menu, TrayCommand.Quit, "Quit");
 
-            if (!GetCursorPos(out var point))
-                return TrayCommand.None;
-
+            // Windows only closes the menu on an outside click while its owner is in front,
+            // and it needs the empty message afterward.
             MakeForeground(owner);
-            var selected = TrackPopupMenuEx(
-                menu,
-                ReturnCommand | RightButton,
-                point.X,
-                point.Y,
-                owner,
-                IntPtr.Zero);
-            PostMessage(owner, 0, IntPtr.Zero, IntPtr.Zero);
-            return Enum.IsDefined(typeof(TrayCommand), selected)
-                ? (TrayCommand)selected
-                : TrayCommand.None;
+            var selected = NativeMethods.TrackPopupMenuEx(
+                menu, ReturnCommand | RightButton, point.X, point.Y, owner, IntPtr.Zero);
+            NativeMethods.PostMessage(owner, 0, IntPtr.Zero, IntPtr.Zero);
+            return (TrayCommand)selected;
         }
         finally
         {
-            DestroyMenu(menu);
+            NativeMethods.DestroyMenu(menu);
         }
     }
 
-    private static void Append(IntPtr menu, bool check, uint id, string text)
-    {
-        AppendMenu(menu, StringItem | (check ? Checked : 0), (UIntPtr)id, text);
-    }
+    private static void Append(IntPtr menu, TrayCommand command, string text, bool isChecked = false) =>
+        NativeMethods.AppendMenu(menu, StringItem | (isChecked ? CheckedItem : 0), (UIntPtr)(uint)command, text);
 
     private static void MakeForeground(IntPtr owner)
     {
-        var foreground = GetForegroundWindow();
-        var foregroundThread = GetWindowThreadProcessId(foreground, out _);
-        var currentThread = GetCurrentThreadId();
-        var attached = foregroundThread != 0 && foregroundThread != currentThread
-            && AttachThreadInput(foregroundThread, currentThread, true);
-        SetForegroundWindow(owner);
+        var foreground = NativeMethods.GetForegroundWindow();
+        var foregroundThread = NativeMethods.GetWindowThreadProcessId(foreground, out _);
+        var currentThread = NativeMethods.GetCurrentThreadId();
+        var attached = foregroundThread != 0
+            && foregroundThread != currentThread
+            && NativeMethods.AttachThreadInput(foregroundThread, currentThread, true);
+        NativeMethods.SetForegroundWindow(owner);
         if (attached)
-            AttachThreadInput(foregroundThread, currentThread, false);
+            NativeMethods.AttachThreadInput(foregroundThread, currentThread, false);
     }
-
-    private const uint StringItem = 0x0000;
-    private const uint Checked = 0x0008;
-    private const uint Popup = 0x0010;
-    private const uint Separator = 0x0800;
-    private const uint RightButton = 0x0002;
-    private const uint ReturnCommand = 0x0100;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Point
-    {
-        public int X;
-        public int Y;
-    }
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr CreatePopupMenu();
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern bool AppendMenu(IntPtr menu, uint flags, UIntPtr id, string? text);
-
-    [DllImport("user32.dll")]
-    private static extern bool DestroyMenu(IntPtr menu);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetCursorPos(out Point point);
-
-    [DllImport("user32.dll")]
-    private static extern int TrackPopupMenuEx(IntPtr menu, uint flags, int x, int y, IntPtr owner, IntPtr parameters);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
-
-    [DllImport("kernel32.dll")]
-    private static extern uint GetCurrentThreadId();
-
-    [DllImport("user32.dll")]
-    private static extern bool AttachThreadInput(uint sourceThread, uint targetThread, bool attach);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(IntPtr window);
-
-    [DllImport("user32.dll")]
-    private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 }

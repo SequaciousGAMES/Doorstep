@@ -1,6 +1,6 @@
 using System.IO;
 
-namespace Doorstep;
+namespace Doorstep.Services;
 
 internal static class UpdateSettings
 {

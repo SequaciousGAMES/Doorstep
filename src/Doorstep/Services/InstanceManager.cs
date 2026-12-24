@@ -1,50 +1,53 @@
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
-using System.Security.AccessControl;
-using System.Security.Principal;
 
-namespace Doorstep;
+namespace Doorstep.Services;
 
+/// <summary>Keeps one copy of Doorstep running for each Windows session, and lets a second launch signal it.</summary>
 internal static class InstanceManager
 {
-    private const string PipeName = "Doorstep.Command";
+    public const string ShowCommand = "show";
+    public const string TestToastCommand = "test-toast";
+
+    private static readonly TimeSpan ListenRetryDelay = TimeSpan.FromSeconds(1);
+    private static readonly string PipeName = CreatePipeName();
     private static Mutex? _mutex;
 
+    /// <summary>Returns false when another copy is already running.</summary>
     public static bool TryStart(Action<string> onCommand)
     {
-        var created = false;
         try
         {
-            _mutex = new Mutex(true, @"Local\Doorstep.SingleInstance", out created);
-        }
-        catch (AbandonedMutexException)
-        {
-            created = true;
-        }
+            var mutex = new Mutex(initiallyOwned: false, @"Local\Doorstep.SingleInstance", out var created);
+            if (!created)
+            {
+                mutex.Dispose();
+                return false;
+            }
 
-        if (!created)
+            _mutex = mutex;
+        }
+        catch (UnauthorizedAccessException)
         {
-            _mutex?.Dispose();
-            _mutex = null;
+            // The running copy was started as administrator.
             return false;
         }
 
-        var ready = new ManualResetEventSlim(false);
-        var thread = new Thread(() => Listen(onCommand, ready))
+        new Thread(() => Listen(onCommand))
         {
             IsBackground = true,
             Name = "Doorstep.Instance"
-        };
-        thread.Start();
-        ready.Wait(TimeSpan.FromSeconds(2));
+        }.Start();
         return true;
     }
 
     public static void Signal(string command)
     {
-        using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out);
-        client.Connect(1500);
-        using var writer = new StreamWriter(client) { AutoFlush = true };
+        using var client = new NamedPipeClientStream(
+            ".", PipeName, PipeDirection.Out, PipeOptions.CurrentUserOnly);
+        client.Connect(TimeSpan.FromSeconds(3));
+        using var writer = new StreamWriter(client);
         writer.WriteLine(command);
     }
 
@@ -54,48 +57,37 @@ internal static class InstanceManager
         _mutex = null;
     }
 
-    private static void Listen(Action<string> onCommand, ManualResetEventSlim ready)
+    private static void Listen(Action<string> onCommand)
     {
         while (true)
         {
             try
             {
-                using var server = CreateServer();
-                ready.Set();
+                using var server = new NamedPipeServerStream(
+                    PipeName,
+                    PipeDirection.In,
+                    maxNumberOfServerInstances: 1,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.CurrentUserOnly);
                 server.WaitForConnection();
                 using var reader = new StreamReader(server);
                 var command = reader.ReadLine()?.Trim();
-                if (command is "show" or "test-toast")
+                if (command is ShowCommand or TestToastCommand)
                     onCommand(command);
             }
             catch (Exception ex)
             {
                 StatusLog.Write("instance pipe: " + ex.Message);
-                Thread.Sleep(200);
+                Thread.Sleep(ListenRetryDelay);
             }
         }
     }
 
-    private static NamedPipeServerStream CreateServer()
+    // Pipe names are shared by every session on the PC, while the mutex is not. Without
+    // the session number, two signed-in people would compete for the same pipe.
+    private static string CreatePipeName()
     {
-        var security = new PipeSecurity();
-        var user = WindowsIdentity.GetCurrent().User;
-        if (user != null)
-        {
-            security.AddAccessRule(new PipeAccessRule(
-                user,
-                PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance,
-                AccessControlType.Allow));
-        }
-
-        return NamedPipeServerStreamAcl.Create(
-            PipeName,
-            PipeDirection.In,
-            1,
-            PipeTransmissionMode.Byte,
-            PipeOptions.None,
-            inBufferSize: 0,
-            outBufferSize: 0,
-            security);
+        using var process = Process.GetCurrentProcess();
+        return $"Doorstep.Command.{process.SessionId}";
     }
 }

@@ -1,11 +1,23 @@
 using System.Windows.Threading;
 using Microsoft.Toolkit.Uwp.Notifications;
 
-namespace Doorstep;
+namespace Doorstep.Services;
 
+/// <summary>Shows Windows notifications.</summary>
 internal static class ToastService
 {
-    public static void Show(string title, string? body, string? tag, string? url, string? releasePage = null, bool offerInstall = false)
+    /// <summary>The argument that holds the ID the notification was shown with.</summary>
+    public const string IdArgument = "tag";
+    public const string InstallArgument = "install";
+    public const string ReleasePageArgument = "update";
+
+    /// <param name="title">The first line.</param>
+    /// <param name="body">The text under it.</param>
+    /// <param name="id">Up to 64 characters. A notification with the same ID is replaced.</param>
+    /// <param name="releasePage">Adds a button that opens this release page.</param>
+    /// <param name="offerInstall">Adds a button that installs the update.</param>
+    public static void Show(
+        string title, string body, string id, string? releasePage = null, bool offerInstall = false)
     {
         var thread = new Thread(() =>
         {
@@ -14,7 +26,7 @@ internal static class ToastService
             {
                 try
                 {
-                    ShowOnSta(title, body, tag, url, releasePage, offerInstall);
+                    ShowOnSta(title, body, id, releasePage, offerInstall);
                 }
                 finally
                 {
@@ -32,35 +44,40 @@ internal static class ToastService
         thread.Start();
     }
 
-    private static void ShowOnSta(string title, string? body, string? tag, string? url, string? releasePage, bool offerInstall)
+    public static void ShowTest() => Show(
+        "Doorstep",
+        "Notifications are coming from Doorstep, an unofficial app. Alerts can be missed.",
+        "test");
+
+    private static void ShowOnSta(
+        string title, string body, string id, string? releasePage, bool offerInstall)
     {
         try
         {
-            var builder = new ToastContentBuilder().AddText(title);
-            if (!string.IsNullOrWhiteSpace(body))
+            var builder = new ToastContentBuilder()
+                .AddText(title)
+                .AddArgument(IdArgument, id);
+            if (body.Length > 0)
                 builder.AddText(body);
-            if (!string.IsNullOrWhiteSpace(tag))
-                builder.AddArgument("tag", tag);
-            if (!string.IsNullOrWhiteSpace(url) && RingNavigation.IsAllowed(url))
-                builder.AddArgument("url", url);
+
             if (offerInstall)
             {
                 builder.AddButton(new ToastButton()
                     .SetContent("Install update")
-                    .AddArgument("install", "1"));
+                    .AddArgument(InstallArgument));
             }
-            if (!string.IsNullOrWhiteSpace(releasePage) && UpdateChecker.IsReleasePage(releasePage))
+
+            if (releasePage != null)
             {
                 builder.AddButton(new ToastButton()
                     .SetContent("View release")
-                    .AddArgument("update", releasePage));
+                    .AddArgument(ReleasePageArgument, releasePage));
             }
 
             builder.Show(toast =>
             {
                 toast.Group = "Doorstep";
-                if (!string.IsNullOrWhiteSpace(tag))
-                    toast.Tag = tag.Length <= 64 ? tag : tag[..64];
+                toast.Tag = id;
             });
             StatusLog.Write("toast shown: " + title);
         }
@@ -68,14 +85,5 @@ internal static class ToastService
         {
             StatusLog.Write("toast failed: " + ex.Message);
         }
-    }
-
-    public static void ShowTest()
-    {
-        Show(
-            "Doorstep",
-            "Notifications are coming from Doorstep, an unofficial app. Alerts can be missed.",
-            "test",
-            null);
     }
 }

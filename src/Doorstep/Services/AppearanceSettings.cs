@@ -1,12 +1,8 @@
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Interop;
-using System.Windows.Media;
 using Microsoft.Win32;
 
-namespace Doorstep;
+namespace Doorstep.Services;
 
 internal enum AppearanceMode
 {
@@ -15,13 +11,13 @@ internal enum AppearanceMode
     Dark
 }
 
+/// <summary>The chosen appearance, and whether it currently means dark. Use this from the UI thread.</summary>
 internal static class AppearanceSettings
 {
     private static readonly string FilePath = Path.Combine(StatusLog.Folder, "appearance.txt");
-    private static readonly HashSet<Window> TitleBarWaiting = new();
-    private static bool _loaded;
     private static bool _systemDark;
 
+    /// <summary>Raised when the appearance switches between light and dark.</summary>
     public static event Action? Changed;
 
     public static AppearanceMode Mode { get; private set; } = AppearanceMode.System;
@@ -33,126 +29,73 @@ internal static class AppearanceSettings
         _ => _systemDark
     };
 
-    public static System.Drawing.Color PageColor => IsDark
-        ? System.Drawing.Color.FromArgb(255, 16, 20, 24)
-        : System.Drawing.Color.FromArgb(255, 244, 247, 248);
-
     public static void Load()
     {
-        if (_loaded)
-            return;
-        _loaded = true;
         _systemDark = ReadSystemDark();
         Mode = ReadMode();
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
-        StatusLog.Write("appearance " + Mode.ToString().ToLowerInvariant() + (IsDark ? " dark" : " light"));
+        LogCurrent();
     }
 
     public static void Set(AppearanceMode mode)
     {
-        Load();
         if (mode == Mode)
             return;
 
-        Mode = mode;
         try
         {
             Directory.CreateDirectory(StatusLog.Folder);
-            File.WriteAllText(FilePath, mode.ToString().ToLowerInvariant());
+            File.WriteAllText(FilePath, mode.ToString());
         }
         catch (Exception ex)
         {
             StatusLog.Write("appearance save failed: " + ex.Message);
         }
 
-        StatusLog.Write("appearance " + Mode.ToString().ToLowerInvariant() + (IsDark ? " dark" : " light"));
-        Changed?.Invoke();
+        Update(() => Mode = mode);
     }
 
-    public static void Apply(Window window, Border? panel, TextBlock? label)
+    internal static AppearanceMode ParseMode(string text) =>
+        Enum.TryParse<AppearanceMode>(text, ignoreCase: true, out var mode) && Enum.IsDefined(mode)
+            ? mode
+            : AppearanceMode.System;
+
+    // Changing the appearance reloads the Ring page, so listeners only hear about a
+    // change that can be seen. Picking Dark while Windows is already dark is not one.
+    private static void Update(Action change)
     {
-        var background = IsDark ? Color.FromRgb(16, 20, 24) : Color.FromRgb(244, 247, 248);
-        var foreground = IsDark ? Color.FromRgb(215, 226, 232) : Color.FromRgb(26, 36, 40);
-        window.Background = new SolidColorBrush(background);
-        if (panel != null)
-            panel.Background = new SolidColorBrush(background);
-        if (label != null)
-            label.Foreground = new SolidColorBrush(foreground);
-        ApplyTitleBar(window, background, foreground);
+        var wasDark = IsDark;
+        change();
+        LogCurrent();
+        if (IsDark != wasDark)
+            Changed?.Invoke();
     }
-
-    private static void ApplyTitleBar(Window window, Color background, Color foreground)
-    {
-        var hwnd = new WindowInteropHelper(window).Handle;
-        if (hwnd == IntPtr.Zero)
-        {
-            if (TitleBarWaiting.Add(window))
-                window.SourceInitialized += (_, _) => Apply(window, panel: null, label: null);
-            return;
-        }
-
-        TitleBarWaiting.Remove(window);
-        var dark = IsDark ? 1 : 0;
-        DwmSetWindowAttribute(hwnd, UseImmersiveDarkMode, ref dark, sizeof(int));
-        DwmSetWindowAttribute(hwnd, UseImmersiveDarkModeOld, ref dark, sizeof(int));
-
-        var caption = ColorRef(background);
-        var text = ColorRef(foreground);
-        DwmSetWindowAttribute(hwnd, CaptionColor, ref caption, sizeof(int));
-        DwmSetWindowAttribute(hwnd, TextColor, ref text, sizeof(int));
-        DwmSetWindowAttribute(hwnd, BorderColor, ref caption, sizeof(int));
-        SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, FrameChanged);
-    }
-
-    private static int ColorRef(Color color) => color.R | (color.G << 8) | (color.B << 16);
-
-    private const int UseImmersiveDarkMode = 20;
-    private const int UseImmersiveDarkModeOld = 19;
-    private const int BorderColor = 34;
-    private const int CaptionColor = 35;
-    private const int TextColor = 36;
-    private const uint FrameChanged = 0x0020 | 0x0001 | 0x0002 | 0x0004 | 0x0010;
-
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
 
     private static void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
     {
-        if (Mode != AppearanceMode.System)
-            return;
-        if (e.Category is not UserPreferenceCategory.General
-            and not UserPreferenceCategory.Color
-            and not UserPreferenceCategory.VisualStyle)
+        if (e.Category is not (UserPreferenceCategory.General
+            or UserPreferenceCategory.Color
+            or UserPreferenceCategory.VisualStyle))
             return;
 
+        // Read even when another mode is chosen, so that System is right when it is picked later.
         var dark = ReadSystemDark();
-        if (dark == _systemDark)
-            return;
-
-        _systemDark = dark;
-        var handler = Changed;
-        if (handler == null)
-            return;
-
-        var dispatcher = Application.Current?.Dispatcher;
-        if (dispatcher == null || dispatcher.CheckAccess())
-            handler();
-        else
-            dispatcher.BeginInvoke(handler);
+        Application.Current?.Dispatcher.BeginInvoke(() =>
+        {
+            if (dark != _systemDark)
+                Update(() => _systemDark = dark);
+        });
     }
+
+    private static void LogCurrent() =>
+        StatusLog.Write($"appearance {Mode} ({(IsDark ? "dark" : "light")})");
 
     private static AppearanceMode ReadMode()
     {
         try
         {
-            var text = File.Exists(FilePath) ? File.ReadAllText(FilePath).Trim() : "";
-            if (text.Equals("light", StringComparison.OrdinalIgnoreCase))
-                return AppearanceMode.Light;
-            if (text.Equals("dark", StringComparison.OrdinalIgnoreCase))
-                return AppearanceMode.Dark;
+            if (File.Exists(FilePath))
+                return ParseMode(File.ReadAllText(FilePath));
         }
         catch (Exception ex)
         {
@@ -168,12 +111,12 @@ internal static class AppearanceSettings
         {
             using var key = Registry.CurrentUser.OpenSubKey(
                 @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-            return key?.GetValue("AppsUseLightTheme") is int light && light == 0;
+            return key?.GetValue("AppsUseLightTheme") is 0;
         }
         catch (Exception ex)
         {
             StatusLog.Write("system theme read failed: " + ex.Message);
-            return true;
+            return false;
         }
     }
 }

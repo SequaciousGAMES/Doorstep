@@ -32,6 +32,12 @@ The first launch asks you to acknowledge that Doorstep is unofficial. The sessio
 
 Windows 10 version 1809 or later, 64-bit. The installer provides the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) when it is not already present.
 
+## Build
+
+Building needs Windows with the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and [Inno Setup 6](https://jrsoftware.org/isdl.php). `installer\Build.ps1` writes the release package and the installer to `artifacts`. `dotnet test` runs the tests.
+
+The version is set in `src\Doorstep\Doorstep.csproj`. Pushing a tag that matches it, such as `v1.0.0`, publishes a release.
+
 ## License
 
 Doorstep is free software under the [GNU General Public License v3.0](LICENSE).

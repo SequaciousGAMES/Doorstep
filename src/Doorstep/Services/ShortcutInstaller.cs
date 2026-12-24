@@ -2,57 +2,46 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace Doorstep;
+namespace Doorstep.Services;
 
+/// <summary>
+/// Writes the Start menu shortcut for the current user. Windows takes the name and icon on
+/// Doorstep's notifications from the shortcut that carries its app ID.
+/// </summary>
 internal static class ShortcutInstaller
 {
-    public static void Ensure(string exePath)
+    private const ushort UnicodeString = 31; // VT_LPWSTR
+    private const int ShowNormal = 1;
+
+    private static readonly PropertyKey AppUserModelIdKey =
+        new(new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), 5);
+
+    public static void Write(string exePath)
     {
-        if (string.IsNullOrWhiteSpace(exePath))
+        if (exePath.Length == 0)
             return;
 
         var programs = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
         Directory.CreateDirectory(programs);
-        var desired = Path.Combine(programs, "Doorstep.lnk");
-        var match = Directory.GetFiles(programs, "*.lnk")
-            .FirstOrDefault(path =>
-                !PathsEqual(path, desired) &&
-                PathsEqual(ReadTarget(path), exePath));
 
-        if (match != null)
-        {
-            File.Copy(match, desired, overwrite: true);
-            if (string.Equals(Path.GetFileName(match), "Doorstep.lnk", StringComparison.OrdinalIgnoreCase))
-                File.Delete(match);
-            StatusLog.Write("shortcut ready " + desired);
-            return;
-        }
-
-        if (File.Exists(desired) && PathsEqual(ReadTarget(desired), exePath))
-        {
-            WriteShortcut(desired, exePath);
-            StatusLog.Write("shortcut ready " + desired);
-            return;
-        }
-
-        StatusLog.Write("creating shortcut");
-        WriteShortcut(desired, exePath);
-        StatusLog.Write("shortcut created " + desired);
-    }
-
-    private static void WriteShortcut(string shortcutPath, string exePath)
-    {
         var link = (IShellLinkW)new CShellLink();
         link.SetPath(exePath);
-        link.SetArguments("");
         link.SetWorkingDirectory(Path.GetDirectoryName(exePath) ?? "");
         link.SetIconLocation(exePath, 0);
         link.SetDescription("Doorstep (unofficial)");
-        link.SetShowCmd(1);
+        link.SetShowCmd(ShowNormal);
+        SetAppId((IPropertyStore)link);
+        ((IPersistFile)link).Save(Path.Combine(programs, "Doorstep.lnk"), true);
+    }
 
-        var store = (IPropertyStore)link;
-        var key = new PropertyKey(new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), 5);
-        var value = PropVariant.FromString(AppIdentity.AppUserModelId);
+    private static void SetAppId(IPropertyStore store)
+    {
+        var key = AppUserModelIdKey;
+        var value = new PropVariant
+        {
+            VariantType = UnicodeString,
+            Pointer = Marshal.StringToCoTaskMemUni(AppIdentity.AppUserModelId)
+        };
         try
         {
             store.SetValue(ref key, ref value);
@@ -60,55 +49,18 @@ internal static class ShortcutInstaller
         }
         finally
         {
-            PropVariantClear(ref value);
+            _ = PropVariantClear(ref value);
         }
-
-        var file = (IPersistFile)link;
-        file.Save(shortcutPath, true);
-    }
-
-    private static string? ReadTarget(string shortcutPath)
-    {
-        try
-        {
-            var type = Type.GetTypeFromProgID("WScript.Shell");
-            if (type == null)
-                return null;
-            dynamic shell = Activator.CreateInstance(type)!;
-            dynamic shortcut = shell.CreateShortcut(shortcutPath);
-            return shortcut.TargetPath as string;
-        }
-        catch (Exception ex)
-        {
-            StatusLog.Write("shortcut read failed: " + ex.Message);
-            return null;
-        }
-    }
-
-    private static bool PathsEqual(string? left, string? right)
-    {
-        if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
-            return false;
-        return string.Equals(
-            Path.GetFullPath(left),
-            Path.GetFullPath(right),
-            StringComparison.OrdinalIgnoreCase);
     }
 
     [DllImport("ole32.dll")]
     private static extern int PropVariantClear(ref PropVariant value);
 
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
-    private struct PropertyKey
+    private struct PropertyKey(Guid formatId, uint propertyId)
     {
-        public Guid FormatId;
-        public uint PropertyId;
-
-        public PropertyKey(Guid formatId, uint propertyId)
-        {
-            FormatId = formatId;
-            PropertyId = propertyId;
-        }
+        public Guid FormatId = formatId;
+        public uint PropertyId = propertyId;
     }
 
     [StructLayout(LayoutKind.Explicit, Size = 24)]
@@ -119,22 +71,11 @@ internal static class ShortcutInstaller
 
         [FieldOffset(8)]
         public IntPtr Pointer;
-
-        public static PropVariant FromString(string value)
-        {
-            return new PropVariant
-            {
-                VariantType = 31,
-                Pointer = Marshal.StringToCoTaskMemUni(value)
-            };
-        }
     }
 
     [ComImport]
     [Guid("00021401-0000-0000-C000-000000000046")]
-    private class CShellLink
-    {
-    }
+    private class CShellLink;
 
     [ComImport]
     [Guid("000214F9-0000-0000-C000-000000000046")]

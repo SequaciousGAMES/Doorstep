@@ -1,28 +1,27 @@
-using System.Runtime.InteropServices;
 using Microsoft.Toolkit.Uwp.Notifications;
 
-namespace Doorstep;
+namespace Doorstep.Services;
 
+/// <summary>The identity that Windows uses for Doorstep's notifications, shortcut, and taskbar button.</summary>
 internal static class AppIdentity
 {
+    /// <summary>The installer's shortcut carries the same ID.</summary>
     public const string AppUserModelId = "Local.Doorstep";
 
-    public static string ExecutablePath =>
-        Environment.ProcessPath
-        ?? System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName
-        ?? "";
+    public static string ExecutablePath => Environment.ProcessPath ?? "";
 
     public static void SetProcessId()
     {
-        SetCurrentProcessExplicitAppUserModelID(AppUserModelId);
+        var result = NativeMethods.SetCurrentProcessExplicitAppUserModelID(AppUserModelId);
+        if (result != 0)
+            StatusLog.Write($"app ID failed: 0x{result:X8}");
     }
 
     public static void Register()
     {
         try
         {
-            ToastNotificationManagerCompat.OnActivated += args =>
-                ActivationRouter.Enqueue(args.Argument);
+            ToastNotificationManagerCompat.OnActivated += args => ActivationRouter.Enqueue(args.Argument);
         }
         catch (Exception ex)
         {
@@ -31,14 +30,11 @@ internal static class AppIdentity
 
         try
         {
-            ShortcutInstaller.Ensure(ExecutablePath);
+            ShortcutInstaller.Write(ExecutablePath);
         }
         catch (Exception ex)
         {
             StatusLog.Write("shortcut failed: " + ex.Message);
         }
     }
-
-    [DllImport("shell32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
 }

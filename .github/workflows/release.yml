@@ -14,12 +14,26 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: "8.0.x"
+          dotnet-version: "10.0.x"
+
+      # Doorstep compares its own version with the tag. If they differ, it offers the update forever.
+      - name: Check that the tag matches the version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: pwsh
+        run: |
+          $version = dotnet msbuild ./src/Doorstep/Doorstep.csproj -getProperty:Version
+          if ("v$version" -ne $env:RELEASE_TAG) {
+            throw "The tag is $env:RELEASE_TAG, but Doorstep.csproj has version $version."
+          }
+
+      - name: Run the tests
+        run: dotnet test Doorstep.sln -c Release
 
       - name: Install Inno Setup
         shell: pwsh

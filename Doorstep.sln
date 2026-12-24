@@ -7,6 +7,10 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{B37C219C-27C
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Doorstep", "src\Doorstep\Doorstep.csproj", "{CCC2CC82-EA53-41A1-A8C0-A2838F993C8C}"
 EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{0AB3BF05-4346-4AA6-1389-037BE0695223}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Doorstep.Tests", "tests\Doorstep.Tests\Doorstep.Tests.csproj", "{B5511B8A-9AC2-4EDF-A53B-771139F30AF7}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -20,8 +24,13 @@ Global
 		{CCC2CC82-EA53-41A1-A8C0-A2838F993C8C}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{CCC2CC82-EA53-41A1-A8C0-A2838F993C8C}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{CCC2CC82-EA53-41A1-A8C0-A2838F993C8C}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B5511B8A-9AC2-4EDF-A53B-771139F30AF7}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B5511B8A-9AC2-4EDF-A53B-771139F30AF7}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B5511B8A-9AC2-4EDF-A53B-771139F30AF7}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B5511B8A-9AC2-4EDF-A53B-771139F30AF7}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{CCC2CC82-EA53-41A1-A8C0-A2838F993C8C} = {B37C219C-27C4-4103-8ADA-A8CC5B3CFA1B}
+		{B5511B8A-9AC2-4EDF-A53B-771139F30AF7} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 	EndGlobalSection
 EndGlobal

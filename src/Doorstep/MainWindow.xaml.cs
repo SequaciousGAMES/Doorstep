@@ -1,96 +1,44 @@
 using System.ComponentModel;
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Threading;
+using Doorstep.Services;
 using H.NotifyIcon;
+using H.NotifyIcon.Core;
+using Microsoft.Toolkit.Uwp.Notifications;
+using Microsoft.Web.WebView2.Wpf;
 
 namespace Doorstep;
 
 public partial class MainWindow : Window
 {
-    private readonly RingBrowser _browser;
-    private TaskbarIcon? _tray;
-    private readonly DispatcherTimer _resumeTimer;
+    // Parking moves the window off every screen instead of hiding it, so the Ring
+    // page keeps running and can still raise notifications.
+    private const double ParkedPosition = -32000;
+
+    private const string LoadingMessage = "Loading the Ring dashboard…";
+
+    private static readonly TimeSpan BrowserRestartDelay = TimeSpan.FromSeconds(5);
+
+    private readonly Size _defaultSize;
+    private readonly TaskbarIcon _tray;
+    private WebView2? _webView;
+    private RingBrowser? _browser;
+    private Rect _restoreBounds = Rect.Empty;
+    private bool _maximized;
     private bool _parked;
-    private bool _restoring;
     private bool _allowExit;
-    private bool _handlingState;
-    private Rect _restoreBounds;
+    private bool _browserStarting;
+    private bool _trayMenuOpen;
 
     public MainWindow()
     {
-        StatusLog.Write("window init");
         InitializeComponent();
-        StatusLog.Write("window xaml");
-        Root.Children.Remove(WebView);
-        AppearanceSettings.Apply(this, LoadingPanel, LoadingText);
+        _defaultSize = new Size(Width, Height);
+        _tray = BuildTray();
+        LoadingText.Text = LoadingMessage;
+        WindowTheme.Apply(this);
         AppearanceSettings.Changed += OnAppearanceChanged;
-        UpdateChecker.ExitRequested += Quit;
-        _browser = new RingBrowser(WebView);
-        _browser.NavigationSucceeded += (_, _) => LoadingPanel.Visibility = Visibility.Collapsed;
-        _browser.NavigationFailed += (_, status) =>
-        {
-            if (LoadingPanel.Visibility == Visibility.Visible)
-                LoadingText.Text = "Couldn't reach Ring (" + status + "). Use Reload in the tray menu.";
-        };
-        _resumeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
-        _resumeTimer.Tick += (_, _) =>
-        {
-            if (_parked)
-                _browser.ResumeIfSuspended();
-        };
-        _resumeTimer.Start();
-    }
-
-    public void StartShell()
-    {
-        BeginBrowser();
-        if (UpdateSettings.CheckAtStartup)
-            UpdateChecker.Check(announce: false);
-    }
-
-    public void BeginBrowser()
-    {
-        Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
-        {
-            _ = StartBrowserAsync();
-        }));
-    }
-
-    private async Task StartBrowserAsync()
-    {
-        try
-        {
-            StatusLog.Write("browser starting");
-            var environment = await WebViewEnvironment.GetAsync();
-            StatusLog.Write("environment ready");
-            Root.Children.Insert(0, WebView);
-            StatusLog.Write("webview inserted");
-            WebView.Visibility = Visibility.Visible;
-            StatusLog.Write("webview visible");
-            await _browser.InitializeAsync(RingNavigation.DashboardUrl, environment);
-            StatusLog.Write("browser ready");
-        }
-        catch (Exception ex)
-        {
-            StatusLog.Write("webview init failed: " + ex);
-            LoadingText.Text = "Doorstep couldn't start the browser view.";
-        }
-        finally
-        {
-            EnsureTray();
-        }
-    }
-
-    private void EnsureTray()
-    {
-        if (_tray != null)
-            return;
-
-        StatusLog.Write("creating tray");
-        _tray = CreateTray();
-        StatusLog.Write("tray ready");
     }
 
     public void StartInTray()
@@ -98,67 +46,62 @@ public partial class MainWindow : Window
         _parked = true;
         ShowActivated = false;
         WindowStartupLocation = WindowStartupLocation.Manual;
-        Left = -32000;
-        Top = -32000;
+        Left = ParkedPosition;
+        Top = ParkedPosition;
+    }
+
+    public void StartShell()
+    {
+        ShowTrayIcon();
+        QueueBrowserStart(TimeSpan.Zero);
+        if (UpdateSettings.CheckAtStartup)
+            UpdateChecker.Check(announce: false);
     }
 
     public void BringToFront()
     {
-        _restoring = true;
-        try
-        {
-            _parked = false;
-            ShowActivated = true;
-            RestoreSavedBounds();
-            if (!IsVisible)
-                Show();
+        if (_allowExit)
+            return;
+
+        if (_parked)
+            Unpark();
+        else if (WindowState == WindowState.Minimized)
             WindowState = WindowState.Normal;
-            ApplyToolWindow(false);
-            Activate();
-            Topmost = true;
-            Topmost = false;
-            StatusLog.Write("window restored");
-        }
-        finally
-        {
-            _restoring = false;
-        }
+
+        Activate();
+        Topmost = true;
+        Topmost = false;
     }
 
     public void OpenFromToast(string? arguments)
     {
-        if (ActivationRouter.GetArgument(arguments, "install") == "1")
+        var parsed = ToastArguments.Parse(arguments);
+        if (parsed.Contains(ToastService.InstallArgument))
         {
             UpdateChecker.Install();
             return;
         }
 
-        var update = ActivationRouter.GetArgument(arguments, "update");
-        if (!string.IsNullOrWhiteSpace(update))
+        if (parsed.TryGetValue(ToastService.ReleasePageArgument, out string page))
         {
-            if (UpdateChecker.IsReleasePage(update))
-                RingNavigation.OpenExternal(update);
+            if (GitHubRelease.IsReleasePage(page))
+                RingNavigation.OpenExternal(page);
             return;
         }
 
         BringToFront();
-        var tag = ActivationRouter.GetArgument(arguments, "tag");
-        _browser.ReportClicked(tag);
-        var url = ActivationRouter.GetArgument(arguments, "url");
-        if (RingNavigation.IsAllowed(url))
-        {
-            _browser.Navigate(url!);
-            return;
-        }
-
-        if (!SourceIsAccount())
-            _browser.Navigate(RingNavigation.DashboardUrl);
+        if (parsed.TryGetValue(ToastService.IdArgument, out string id))
+            _browser?.Notifications.ReportClicked(id);
+        _browser?.ShowDashboard();
     }
+
+    /// <summary>Lets the window close for real. Until then, closing it parks it in the notification area.</summary>
+    public void AllowExit() => _allowExit = true;
 
     public void Quit()
     {
-        _allowExit = true;
-        foreach (var popup in Application.Current.Windows.OfType<PopupWindow>().ToList())
+        AllowExit();
+        foreach (var popup in OpenPopups())
             popup.Close();
 
         Close();
@@ -167,87 +110,188 @@ public partial class MainWindow : Window
 
     protected override void OnSourceInitialized(EventArgs e)
     {
-        StatusLog.Write("source initialized");
         base.OnSourceInitialized(e);
         if (_parked)
-            ApplyToolWindow(true);
+            SetToolWindow(true);
     }
 
     protected override void OnStateChanged(EventArgs e)
     {
         base.OnStateChanged(e);
-        if (_handlingState || _allowExit || _restoring || WindowState != WindowState.Minimized)
+        if (_allowExit || _parked)
             return;
 
-        _handlingState = true;
-        WindowState = WindowState.Normal;
-        Park();
-        _handlingState = false;
+        if (WindowState == WindowState.Minimized)
+            Park();
+        else
+            _maximized = WindowState == WindowState.Maximized;
     }
 
     protected override void OnClosing(CancelEventArgs e)
     {
-        if (!_allowExit && !UpdateChecker.IsInstalling)
+        base.OnClosing(e);
+        if (_allowExit)
         {
-            e.Cancel = true;
-            if (!_restoring)
-                Park();
+            AppearanceSettings.Changed -= OnAppearanceChanged;
+            _tray.Dispose();
+            _browser?.Dispose();
             return;
         }
 
-        _allowExit = true;
+        e.Cancel = true;
+        Park();
+    }
 
-        _resumeTimer.Stop();
-        _tray?.Dispose();
-        _browser.Dispose();
-        base.OnClosing(e);
+    private static List<PopupWindow> OpenPopups() =>
+        Application.Current.Windows.OfType<PopupWindow>().ToList();
+
+    private void QueueBrowserStart(TimeSpan delay)
+    {
+        if (_browserStarting)
+            return;
+
+        _browserStarting = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Normal, () => _ = StartBrowserAsync(delay));
+    }
+
+    private async Task StartBrowserAsync(TimeSpan delay)
+    {
+        try
+        {
+            await Task.Delay(delay);
+            var environment = await WebViewEnvironment.GetAsync();
+            if (_allowExit)
+                return;
+
+            _webView = new WebView2();
+            _browser = new RingBrowser(_webView) { RetriesFailedPages = true };
+            _browser.PageShown += (_, _) => ShowPage();
+            _browser.NavigationFailed += (_, failure) => OnNavigationFailed(failure);
+            _browser.Stopped += (_, _) => Dispatcher.BeginInvoke(() => RestartBrowser(BrowserRestartDelay));
+            Root.Children.Insert(0, _webView);
+            await _browser.InitializeAsync(RingNavigation.DashboardUrl, environment);
+            StatusLog.Write("browser ready");
+        }
+        catch (Exception ex)
+        {
+            StatusLog.Write("webview init failed: " + ex);
+            ShowMessage("Doorstep couldn't start the browser view. Use Reload in the tray menu to try again.");
+        }
+        finally
+        {
+            _browserStarting = false;
+        }
+    }
+
+    // The control can't be used again after its browser process ends, so it is replaced.
+    private void RestartBrowser(TimeSpan delay)
+    {
+        if (_allowExit)
+            return;
+
+        StatusLog.Write("restarting browser");
+        ShowMessage(LoadingMessage);
+        if (_webView != null)
+            Root.Children.Remove(_webView);
+        _browser?.Dispose();
+        _browser = null;
+        _webView = null;
+        WebViewEnvironment.Reset();
+        QueueBrowserStart(delay);
+    }
+
+    private void ShowPage()
+    {
+        LoadingText.Visibility = Visibility.Collapsed;
+        _webView?.Visibility = Visibility.Visible;
+    }
+
+    // The browser view is a native child window that always draws over WPF content,
+    // so it has to be hidden for the message to be seen.
+    private void ShowMessage(string message)
+    {
+        LoadingText.Text = message;
+        LoadingText.Visibility = Visibility.Visible;
+        _webView?.Visibility = Visibility.Hidden;
+    }
+
+    private void OnNavigationFailed(NavigationFailure failure)
+    {
+        // Once a page has been shown, the browser's own error page says what went wrong.
+        if (LoadingText.Visibility != Visibility.Visible)
+            return;
+
+        ShowMessage(failure.WillRetry
+            ? $"Couldn't reach Ring ({failure.Status}). Doorstep will try again shortly."
+            : $"Couldn't reach Ring ({failure.Status}). Use Reload in the tray menu.");
     }
 
     private void Park()
     {
-        if (_allowExit || _parked)
+        if (_parked)
             return;
 
-        RememberBounds();
+        // Set first, so that the state change below is not taken for the user's own.
         _parked = true;
-        if (WindowState != WindowState.Normal)
-            WindowState = WindowState.Normal;
-        ApplyToolWindow(true);
-        Left = -32000;
-        Top = -32000;
-        _browser.ResumeIfSuspended();
+        _restoreBounds = WindowState == WindowState.Normal
+            ? new Rect(Left, Top, Width, Height)
+            : RestoreBounds;
+        WindowState = WindowState.Normal;
+        SetToolWindow(true);
+        Left = ParkedPosition;
+        Top = ParkedPosition;
         StatusLog.Write("window parked");
     }
 
-    private void RememberBounds()
+    private void Unpark()
     {
-        var bounds = WindowState == WindowState.Normal
-            ? new Rect(Left, Top, Width, Height)
-            : RestoreBounds;
-        if (bounds.Width >= MinWidth && bounds.Height >= MinHeight && bounds.Left > -10000)
-            _restoreBounds = bounds;
+        var bounds = WindowPlacement.Restore(
+            _restoreBounds,
+            _defaultSize,
+            SystemParameters.WorkArea,
+            new Rect(
+                SystemParameters.VirtualScreenLeft,
+                SystemParameters.VirtualScreenTop,
+                SystemParameters.VirtualScreenWidth,
+                SystemParameters.VirtualScreenHeight));
+        Left = bounds.Left;
+        Top = bounds.Top;
+        Width = bounds.Width;
+        Height = bounds.Height;
+        SetToolWindow(false);
+        if (_maximized)
+            WindowState = WindowState.Maximized;
+        _parked = false;
+        StatusLog.Write("window restored");
     }
 
-    private void RestoreSavedBounds()
+    private TaskbarIcon BuildTray()
     {
-        if (_restoreBounds.Width >= MinWidth && _restoreBounds.Height >= MinHeight)
+        var tray = new TaskbarIcon
         {
-            Left = _restoreBounds.Left;
-            Top = _restoreBounds.Top;
-            Width = _restoreBounds.Width;
-            Height = _restoreBounds.Height;
-            return;
-        }
-
-        Width = 1200;
-        Height = 800;
-        Left = SystemParameters.WorkArea.Left + ((SystemParameters.WorkArea.Width - Width) / 2);
-        Top = SystemParameters.WorkArea.Top + ((SystemParameters.WorkArea.Height - Height) / 2);
+            ToolTipText = "Doorstep (unofficial)",
+            Icon = LoadTrayIcon(),
+            MenuActivation = PopupActivationMode.RightClick,
+            NoLeftClickDelay = true
+        };
+        tray.TrayLeftMouseUp += (_, _) => BringToFront();
+        tray.TrayRightMouseUp += (_, _) => QueueTrayMenu();
+        tray.TrayContextMenuOpen += (_, _) => QueueTrayMenu();
+        return tray;
     }
 
-    private bool SourceIsAccount()
+    private void ShowTrayIcon()
     {
-        return _browser.Source.Contains("account.ring.com", StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            // Efficiency mode would hold the whole process at idle priority for good.
+            _tray.ForceCreate(enablesEfficiencyMode: false);
+        }
+        catch (Exception ex)
+        {
+            // The icon adds itself later if the taskbar was not ready yet.
+            StatusLog.Write("tray icon failed: " + ex.Message);
+        }
     }
 
     private static System.Drawing.Icon LoadTrayIcon()
@@ -260,46 +304,34 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            StatusLog.Write("tray icon failed: " + ex.Message);
+            StatusLog.Write("tray icon image failed: " + ex.Message);
         }
 
         return System.Drawing.SystemIcons.Application;
     }
 
-    private TaskbarIcon CreateTray()
-    {
-        var tray = new TaskbarIcon
-        {
-            ToolTipText = "Doorstep (unofficial)",
-            Icon = LoadTrayIcon(),
-            MenuActivation = H.NotifyIcon.Core.PopupActivationMode.RightClick,
-            NoLeftClickDelay = true
-        };
-        tray.TrayLeftMouseUp += (_, _) => BringToFront();
-        tray.TrayRightMouseUp += (_, _) => QueueTrayMenu();
-        tray.TrayContextMenuOpen += (_, _) => QueueTrayMenu();
-        tray.ForceCreate(true);
-        return tray;
-    }
-
-    private bool _trayMenuQueued;
-
+    // One right click raises both tray events, and the menu blocks while it is open.
     private void QueueTrayMenu()
     {
-        if (_trayMenuQueued)
+        if (_trayMenuOpen)
             return;
 
-        _trayMenuQueued = true;
+        _trayMenuOpen = true;
         Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
         {
-            _trayMenuQueued = false;
-            ShowTrayMenu();
+            try
+            {
+                ShowTrayMenu();
+            }
+            finally
+            {
+                _trayMenuOpen = false;
+            }
         });
     }
 
     private void ShowTrayMenu()
     {
-        StatusLog.Write("tray right click");
         var command = TrayMenu.Show(
             new WindowInteropHelper(this).Handle,
             AppearanceSettings.Mode,
@@ -312,7 +344,7 @@ public partial class MainWindow : Window
                 BringToFront();
                 break;
             case TrayCommand.Reload:
-                _browser.Reload();
+                Reload();
                 break;
             case TrayCommand.Test:
                 ToastService.ShowTest();
@@ -344,7 +376,18 @@ public partial class MainWindow : Window
         }
     }
 
-    private void ToggleStartup()
+    private void Reload()
+    {
+        if (_browserStarting)
+            return;
+
+        if (_browser?.Core == null)
+            RestartBrowser(TimeSpan.Zero);
+        else
+            _browser.Reload();
+    }
+
+    private static void ToggleStartup()
     {
         try
         {
@@ -358,55 +401,17 @@ public partial class MainWindow : Window
 
     private void OnAppearanceChanged()
     {
-        if (_allowExit)
-            return;
-
-        AppearanceSettings.Apply(this, LoadingPanel, LoadingText);
-        _browser.ApplyAppearance(reload: true);
-        foreach (var popup in Application.Current.Windows.OfType<PopupWindow>().ToList())
+        WindowTheme.Apply(this);
+        _browser?.ApplyAppearance();
+        foreach (var popup in OpenPopups())
             popup.ApplyAppearance();
     }
 
-    private void ApplyToolWindow(bool tool)
+    // A tool window has no taskbar button and is left out of Alt+Tab.
+    private void SetToolWindow(bool tool)
     {
         var handle = new WindowInteropHelper(this).Handle;
-        if (handle == IntPtr.Zero)
-            return;
-
-        const int extendedStyle = -20;
-        const long toolWindow = 0x00000080;
-        const long appWindow = 0x00040000;
-        var style = GetWindowLong(handle, extendedStyle).ToInt64();
-        style = tool
-            ? (style | toolWindow) & ~appWindow
-            : (style & ~toolWindow) | appWindow;
-        SetWindowLong(handle, extendedStyle, new IntPtr(style));
-        SetWindowPos(handle, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020);
-    }
-
-    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
-    private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
-
-    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
-    private static extern IntPtr GetWindowLong32(IntPtr hWnd, int nIndex);
-
-    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
-    private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-
-    [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
-    private static extern IntPtr SetWindowLong32(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
-
-    private static IntPtr GetWindowLong(IntPtr handle, int index) =>
-        IntPtr.Size == 8 ? GetWindowLongPtr64(handle, index) : GetWindowLong32(handle, index);
-
-    private static void SetWindowLong(IntPtr handle, int index, IntPtr value)
-    {
-        if (IntPtr.Size == 8)
-            SetWindowLongPtr64(handle, index, value);
-        else
-            SetWindowLong32(handle, index, value);
+        if (handle != IntPtr.Zero)
+            NativeMethods.SetToolWindow(handle, tool);
     }
 }

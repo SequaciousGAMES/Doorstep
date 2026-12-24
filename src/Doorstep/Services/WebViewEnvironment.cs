@@ -1,46 +1,33 @@
 using System.IO;
 using Microsoft.Web.WebView2.Core;
 
-namespace Doorstep;
+namespace Doorstep.Services;
 
+/// <summary>The one browser environment, and so the one Ring sign-in, that every window shares. Use this from the UI thread.</summary>
 internal static class WebViewEnvironment
 {
-    private static readonly SemaphoreSlim Gate = new(1, 1);
-    private static CoreWebView2Environment? _environment;
+    private static Task<CoreWebView2Environment>? _environment;
 
     public static Task<CoreWebView2Environment> GetAsync()
     {
-        if (_environment != null)
-            return Task.FromResult(_environment);
+        // A failed attempt is not kept, so that the next caller tries again.
+        if (_environment is null or { IsFaulted: true } or { IsCanceled: true })
+            _environment = CreateAsync();
 
-        return CreateAsync();
+        return _environment;
     }
+
+    /// <summary>Drops the environment after its browser process has ended.</summary>
+    public static void Reset() => _environment = null;
 
     private static async Task<CoreWebView2Environment> CreateAsync()
     {
-        await Gate.WaitAsync();
-        try
-        {
-            if (_environment != null)
-                return _environment;
-
-            var folder = Path.Combine(StatusLog.Folder, "WebView2");
-            Directory.CreateDirectory(folder);
-            StatusLog.Write("creating environment");
-            _environment = await CoreWebView2Environment.CreateAsync(
-                browserExecutableFolder: null,
-                userDataFolder: folder);
-            StatusLog.Write("environment created");
-            return _environment;
-        }
-        catch (Exception ex)
-        {
-            StatusLog.Write("environment failed: " + ex.Message);
-            throw;
-        }
-        finally
-        {
-            Gate.Release();
-        }
+        var folder = Path.Combine(StatusLog.Folder, "WebView2");
+        Directory.CreateDirectory(folder);
+        var environment = await CoreWebView2Environment.CreateAsync(
+            browserExecutableFolder: null,
+            userDataFolder: folder);
+        StatusLog.Write("webview runtime " + environment.BrowserVersionString);
+        return environment;
     }
 }
